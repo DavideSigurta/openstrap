@@ -1,0 +1,45 @@
+# Multi-stage Dockerfile for the OpenStrap zero-hardware demo stack:
+# Stage 1 builds the React/TypeScript Web SPA; Stage 2 runs FastAPI + static SPA + seeder.
+
+FROM node:22-alpine AS web-builder
+WORKDIR /web
+COPY src/web/package.json src/web/package-lock.json ./
+RUN npm ci
+COPY src/web/ ./
+RUN npm run build
+
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.9.17 /uv /bin/uv
+
+ARG APP_UID=1000
+ARG APP_GID=1000
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_NO_CACHE=1 \
+    PATH="/app/.venv/bin:${PATH}"
+
+WORKDIR /app
+
+COPY src/backend/pyproject.toml src/backend/uv.lock /app/
+RUN uv sync --locked --no-dev --no-install-project
+
+COPY src/backend/whoop_protocol /app/whoop_protocol
+COPY src/backend/migrations /app/migrations
+COPY src/backend/app /app/app
+COPY src/backend/scripts /app/scripts
+COPY scripts/seed_demo_data.py /app/scripts/seed_demo_data.py
+COPY NOTICE THIRD_PARTY_LICENSES.md /app/
+COPY --from=web-builder /web/dist /app/web_dist
+
+RUN groupadd --gid "${APP_GID}" openstrap \
+    && useradd --uid "${APP_UID}" --gid "${APP_GID}" --create-home --shell /bin/bash openstrap \
+    && mkdir -p /data/raw \
+    && chown -R "${APP_UID}:${APP_GID}" /app /data
+
+USER openstrap
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

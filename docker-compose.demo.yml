@@ -1,0 +1,106 @@
+# OpenStrap Zero-Hardware Demo Stack (1-command quickstart)
+#
+# Usage:
+#   docker compose -f docker-compose.demo.yml up --build
+#
+# Then open http://127.0.0.1:8770 and sign in with demo token: `demo-token`
+#
+# Note: `WHOOP_SESSION_COOKIE_SECURE=false` is enabled strictly for local HTTP demo
+# on loopback (127.0.0.1). Always keep `true` behind HTTPS in self-hosted production.
+
+services:
+  demo-db:
+    image: timescale/timescaledb:2.17.2-pg16-oss
+    restart: unless-stopped
+    mem_limit: 512m
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    environment:
+      POSTGRES_DB: openstrap_demo
+      POSTGRES_USER: openstrap
+      POSTGRES_PASSWORD: demo-password
+      TZ: UTC
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=30"
+    volumes:
+      - openstrap_demo_db:/var/lib/postgresql/data
+    networks:
+      - openstrap-demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openstrap -d openstrap_demo"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  demo-seed:
+    build:
+      context: .
+      dockerfile: src/backend/Dockerfile.demo
+    restart: "no"
+    mem_limit: 512m
+    depends_on:
+      demo-db:
+        condition: service_healthy
+    environment:
+      WHOOP_DB_HOST: demo-db
+      WHOOP_DB_PORT: "5432"
+      WHOOP_DB_NAME: openstrap_demo
+      WHOOP_DB_USER: openstrap
+      WHOOP_DB_PASSWORD: demo-password
+      WHOOP_API_TOKEN: demo-token
+      WHOOP_RAW_ROOT: /data/raw
+      TZ: UTC
+    command: ["python", "/app/scripts/seed_demo_data.py", "--days", "21", "--seed", "42", "--if-empty"]
+    networks:
+      - openstrap-demo
+
+  demo-api:
+    build:
+      context: .
+      dockerfile: src/backend/Dockerfile.demo
+    restart: unless-stopped
+    mem_limit: 512m
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    depends_on:
+      demo-db:
+        condition: service_healthy
+      demo-seed:
+        condition: service_completed_successfully
+    environment:
+      WHOOP_DB_HOST: demo-db
+      WHOOP_DB_PORT: "5432"
+      WHOOP_DB_NAME: openstrap_demo
+      WHOOP_DB_USER: openstrap
+      WHOOP_DB_PASSWORD: demo-password
+      WHOOP_API_TOKEN: demo-token
+      WHOOP_RAW_ROOT: /data/raw
+      WHOOP_WEB_DIST_DIR: /app/web_dist
+      WHOOP_ALLOW_TAILSCALE_USER_HEADER: "false"
+      WHOOP_SESSION_COOKIE_SECURE: "false"
+      WHOOP_SESSION_TTL_S: "604800"
+      TZ: UTC
+    ports:
+      - "127.0.0.1:8770:8000"
+    networks:
+      - openstrap-demo
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  openstrap_demo_db:
+
+networks:
+  openstrap-demo:
+    driver: bridge
