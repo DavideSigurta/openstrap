@@ -1,0 +1,3 @@
+/* Italian Info.plist localization */
+"NSBluetoothAlwaysUsageDescription" = "OpenStrap si connette alla tua fascia compatibile WHOOP 4.0 via Bluetooth per raccogliere la telemetria biometrica grezza, monitorare il battito cardiaco in tempo reale e attivare HR Broadcast.";
+"NSMotionUsageDescription" = "Utilizzato per contare i passi quotidiani tramite CoreMotion su iPhone e integrarli con i dati della fascia.";

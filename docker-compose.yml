@@ -1,0 +1,89 @@
+# OpenStrap Self-Hosted Biometrics Stack
+#
+# Deployment defaults assume docker-compose.yml at the repository root.
+# Build context is `./src` with `backend/Dockerfile`.
+#
+# Operational defaults:
+# - Watchtower auto-updates disabled explicitly on every container.
+# - Explicit memory limits for constrained self-hosted servers.
+# - TimescaleDB has NO host ports (internal Docker network only).
+# - FastAPI binds strictly to 127.0.0.1:${WHOOP_API_PORT:-8770} (front with reverse proxy or Tailscale Serve).
+
+services:
+  whoop-db:
+    image: timescale/timescaledb:2.17.2-pg16-oss
+    container_name: whoop-db
+    restart: unless-stopped
+    mem_limit: ${WHOOP_DB_MEM_LIMIT:-512m}
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    environment:
+      POSTGRES_DB: ${WHOOP_DB_NAME:-whoop}
+      POSTGRES_USER: ${WHOOP_DB_USER:-whoop}
+      POSTGRES_PASSWORD: ${WHOOP_DB_PASSWORD:?WHOOP_DB_PASSWORD must be set in .env}
+      TZ: ${TZ:-UTC}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=30"
+    volumes:
+      - ${WHOOP_DATA_ROOT:-./data}/db:/var/lib/postgresql/data
+    networks:
+      - whoop-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WHOOP_DB_USER:-whoop} -d ${WHOOP_DB_NAME:-whoop}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  whoop-api:
+    build:
+      context: ./src
+      dockerfile: backend/Dockerfile
+      args:
+        APP_UID: ${WHOOP_APP_UID:-1000}
+        APP_GID: ${WHOOP_APP_GID:-1000}
+    container_name: whoop-api
+    restart: unless-stopped
+    mem_limit: ${WHOOP_API_MEM_LIMIT:-512m}
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    depends_on:
+      whoop-db:
+        condition: service_healthy
+    environment:
+      WHOOP_DB_HOST: whoop-db
+      WHOOP_DB_PORT: "5432"
+      WHOOP_DB_NAME: ${WHOOP_DB_NAME:-whoop}
+      WHOOP_DB_USER: ${WHOOP_DB_USER:-whoop}
+      WHOOP_DB_PASSWORD: ${WHOOP_DB_PASSWORD:?WHOOP_DB_PASSWORD must be set in .env}
+      WHOOP_API_TOKEN: ${WHOOP_API_TOKEN:?WHOOP_API_TOKEN must be set in .env}
+      WHOOP_RAW_ROOT: /data/raw
+      WHOOP_WEB_DIST_DIR: /app/web_dist
+      WHOOP_ALLOW_TAILSCALE_USER_HEADER: ${WHOOP_ALLOW_TAILSCALE_USER_HEADER:-false}
+      WHOOP_ALLOWED_TAILSCALE_USER: ${WHOOP_ALLOWED_TAILSCALE_USER:-}
+      WHOOP_SESSION_COOKIE_SECURE: ${WHOOP_SESSION_COOKIE_SECURE:-true}
+      WHOOP_SESSION_TTL_S: ${WHOOP_SESSION_TTL_S:-604800}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${WHOOP_DATA_ROOT:-./data}/raw:/data/raw
+      - ./web_dist:/app/web_dist:ro
+    ports:
+      - "127.0.0.1:${WHOOP_API_PORT:-8770}:8000"
+    networks:
+      - whoop-internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+networks:
+  whoop-internal:
+    driver: bridge

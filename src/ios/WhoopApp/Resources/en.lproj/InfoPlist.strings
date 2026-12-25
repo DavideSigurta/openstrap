@@ -1,0 +1,3 @@
+/* English (Base) Info.plist localization */
+"NSBluetoothAlwaysUsageDescription" = "OpenStrap connects to your compatible WHOOP 4.0 strap over Bluetooth to collect raw biometric telemetry, monitor live heart rate, and toggle HR Broadcast.";
+"NSMotionUsageDescription" = "Used to count daily steps from iPhone CoreMotion and fuse them with wrist strap telemetry.";

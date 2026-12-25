@@ -1,0 +1,56 @@
+# Local data, backups & biometric dumps (never commit real biometric data)
+data/*
+!data/.gitkeep
+backups/
+
+# Secrets & local configuration
+.env
+.env.*
+!.env.example
+*.xcconfig
+!*.example.xcconfig
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# macOS & Editors
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Xcode / Swift
+.build/
+.swiftpm/
+DerivedData/
+src/ios/build/
+src/ios/*.xcodeproj/
+*.xcuserdata
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.ipa
+
+# Frontend / Node (web app)
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+src/web/node_modules/
+src/web/dist/
+src/web/.vite/
+src/web_dist/
+web_dist/

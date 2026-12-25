@@ -1,0 +1,19 @@
+OpenStrap
+Copyright 2026 OpenStrap Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+
+Independent Interoperability & Non-Affiliation Notice:
+OpenStrap is an independent open-source telemetry and physiological signal-processing
+project compatible with WHOOP 4.0 BLE hardware. It is not affiliated with, endorsed by,
+or sponsored by WHOOP, Inc. All product names, logos, and trademarks are the property of
+their respective owners. OpenStrap is intended for educational and personal self-tracking
+purposes only and is not a medical device.
+
+Bundled Font Software (see THIRD_PARTY_LICENSES.md for full license texts):
+- D-DIN (D-DIN.otf, D-DIN-Bold.otf):
+  Copyright (c) 2017, Datto Inc. (fonts@datto.com), with Reserved Font Name D-DIN.
+  Licensed under the SIL Open Font License, Version 1.1.
+- Plus Jakarta Sans (PlusJakartaSans-Regular/Medium/SemiBold/Bold.ttf):
+  Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans).
+  Licensed under the SIL Open Font License, Version 1.1.
