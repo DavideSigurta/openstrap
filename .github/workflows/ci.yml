@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend Tests & Design Tokens
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: src/backend/uv.lock
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync backend dependencies (locked)
+        working-directory: src/backend
+        run: uv sync --locked --group dev --python 3.12
+
+      - name: Run pytest suite
+        working-directory: src/backend
+        run: uv run --frozen pytest -q
+
+      - name: Verify cross-platform design tokens
+        run: python3 design/generate_tokens.py --check
+
+  web:
+    name: Web Typecheck & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: src/web
+        run: npm ci
+
+      - name: Typecheck TypeScript
+        working-directory: src/web
+        run: npm run typecheck
+
+      - name: Build production SPA
+        working-directory: src/web
+        run: npm run build
+
+  swift-packages:
+    name: Swift Packages (WhoopProtocol & WhoopStore)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift & Xcode toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Test WhoopProtocol
+        run: swift test --package-path src/ios/Packages/WhoopProtocol
+
+      - name: Test WhoopStore
+        run: swift test --package-path src/ios/Packages/WhoopStore
+
+  demo-smoke:
+    name: TimescaleDB Demo Seed & API Smoke Test
+    runs-on: ubuntu-latest
+    services:
+      timescaledb:
+        image: timescale/timescaledb:2.17.2-pg16-oss
+        env:
+          POSTGRES_DB: openstrap_demo
+          POSTGRES_USER: openstrap
+          POSTGRES_PASSWORD: demo-password
+          TZ: UTC
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U openstrap -d openstrap_demo"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      WHOOP_DB_HOST: 127.0.0.1
+      WHOOP_DB_PORT: "5432"
+      WHOOP_DB_NAME: openstrap_demo
+      WHOOP_DB_USER: openstrap
+      WHOOP_DB_PASSWORD: demo-password
+      WHOOP_API_TOKEN: demo-token
+      WHOOP_RAW_ROOT: /tmp/openstrap-raw
+      WHOOP_SESSION_COOKIE_SECURE: "false"
+      TZ: UTC
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: src/backend/uv.lock
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync runtime dependencies (locked)
+        working-directory: src/backend
+        run: uv sync --locked --no-dev --python 3.12
+
+      - name: Apply migrations and seed 3 deterministic demo days
+        working-directory: src/backend
+        run: |
+          mkdir -p /tmp/openstrap-raw
+          uv run --frozen python ../../scripts/seed_demo_data.py --days 3 --seed 42
+
+      - name: Smoke test FastAPI /health and /v1/metrics/daily
+        working-directory: src/backend
+        run: |
+          uv run --frozen uvicorn app.main:app --host 127.0.0.1 --port 8770 &
+          API_PID=$!
+          trap 'kill "$API_PID" 2>/dev/null || true' EXIT
+
+          uv run --frozen python - <<'PY'
+          import json
+          import time
+          import urllib.request
+
+          health = None
+          for _ in range(40):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8770/health", timeout=2) as resp:
+                      health = json.loads(resp.read().decode("utf-8"))
+                      if resp.status == 200 and health.get("status") == "ok" and health.get("db") is True:
+                          break
+              except Exception:
+                  time.sleep(0.5)
+
+          assert health == {"status": "ok", "db": True}, f"Unexpected /health payload: {health}"
+
+          req = urllib.request.Request(
+              "http://127.0.0.1:8770/v1/metrics/daily?device_id=DEMO-STRAP-01&limit=10",
+              headers={"Authorization": "Bearer demo-token"},
+          )
+          with urllib.request.urlopen(req, timeout=5) as resp:
+              assert resp.status == 200, f"Unexpected HTTP status: {resp.status}"
+              payload = json.loads(resp.read().decode("utf-8"))
+
+          items = payload.get("items", [])
+          assert len(items) == 3, f"Expected 3 daily items, got {len(items)}"
+          for row in items:
+              assert row["total_sleep_min"] and row["total_sleep_min"] > 0, f"Missing sleep in {row}"
+              assert row["resting_hr"] and row["resting_hr"] > 0, f"Missing resting_hr in {row}"
+              assert row["avg_hrv"] and row["avg_hrv"] > 0, f"Missing avg_hrv in {row}"
+
+          print(f"Demo smoke PASS: /health={health}, days={len(items)}, latest={items[0]['day']}")
+          PY
+
+  hygiene:
+    name: Repository Hygiene & Relative Links
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check forbidden files, leak patterns, and Markdown relative links
+        run: python3 scripts/check_public_hygiene.py
