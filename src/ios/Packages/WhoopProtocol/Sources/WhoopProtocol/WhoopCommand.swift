@@ -37,13 +37,18 @@ public enum WhoopCommand: UInt8, CaseIterable, Sendable {
         [enabled ? 0x01 : 0x00]
     }
 
-    /// `SET_CLOCK` (cmd 10) payload: uint32 LE unix epoch seconds + 2 zero subsecond bytes.
+    /// `SET_CLOCK` (cmd 10) 9-byte payload (`<IIB`):
+    /// `uint32 LE` unix epoch seconds + `uint32 LE` `0x00000439` (`[0x39, 0x04, 0x00, 0x00]`) + `0x00`.
+    /// Validated on WHOOP 4.0 firmware 41.13.2.0+ / 41.16.2.0 (satisfies firmware length-guard `>= 5`).
     public static func setClockPayload(epochSec: UInt32) -> [UInt8] {
         [
             UInt8(epochSec & 0xFF),
             UInt8((epochSec >> 8) & 0xFF),
             UInt8((epochSec >> 16) & 0xFF),
             UInt8((epochSec >> 24) & 0xFF),
+            0x39,
+            0x04,
+            0x00,
             0x00,
             0x00,
         ]

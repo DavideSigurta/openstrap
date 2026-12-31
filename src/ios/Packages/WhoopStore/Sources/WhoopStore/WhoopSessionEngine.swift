@@ -46,8 +46,16 @@ public struct SessionSnapshot: Equatable, Sendable {
 ///   and safe partial-buffer discard on disconnect
 /// - HR Broadcast (`cmd 14`) confirmed by strap events `24/25`
 public final class WhoopSessionEngine {
+    /// Plausible UTC Unix epoch bounds (`2020-01-01T00:00:00Z` .. `2100-01-01T00:00:00Z`).
+    public static let minValidClockEpoch: Int64 = 1_577_836_800
+    public static let maxValidClockEpoch: Int64 = 4_102_444_800
+
     public let deviceId: String
+    /// Soft drift threshold (default `10s`): triggers `SET_CLOCK (10)` + re-read `GET_CLOCK (11)`.
     public let clockDriftThresholdSeconds: Int64
+    /// Hard drift threshold (default `300s`): backfill stays blocked after `SET_CLOCK` only if the
+    /// RTC epoch is outside `2020–2100` or residual drift exceeds this hard bound.
+    public let clockHardBlockDriftSeconds: Int64
 
     private let store: WhoopStore
     private weak var transport: BLECommandTransport?
@@ -56,6 +64,12 @@ public final class WhoopSessionEngine {
     private let onLog: (String) -> Void
     private let onBackfillComplete: () -> Void
     public var onClockValidated: (() -> Void)?
+    public var onSetClockSent: (() -> Void)?
+    /// Optional coordinator hook fired when `COMMAND_RESPONSE(cmd=10)` arrives for a pending `SET_CLOCK`.
+    /// When `nil`, `WhoopSessionEngine` immediately sends `GET_CLOCK (11)` synchronously.
+    /// When set (e.g. by `StrapLinkCoordinator`), the hook owns scheduling `GET_CLOCK (11)` after settle delay.
+    public var onSetClockAcknowledged: (() -> Void)?
+    public var onClockResidualDrift: ((_ deviceClock: Int64, _ wallClock: Int64, _ driftSeconds: Int64) -> Void)?
     public var onBackfillActivity: (() -> Void)?
     public var onHistoricalChunkCommitted: ((_ minSampleTs: UInt32?, _ maxSampleTs: UInt32?, _ endUnix: UInt32) -> Void)?
     public var onCommandResponse: ((_ commandNumber: Int, _ rawFrame: [UInt8]) -> Void)?
@@ -64,9 +78,11 @@ public final class WhoopSessionEngine {
     public private(set) var currentWindowStats = BackfillWindowStats()
     public private(set) var lastWindowStats = BackfillWindowStats()
     public private(set) var latestDownloadedSampleTs: UInt32?
+    public var isAwaitingSetClockResponse: Bool { awaitingSetClockResponse }
 
     private var handshakeStarted = false
     private var clockCorrectionAttempted = false
+    private var awaitingSetClockResponse = false
     private var chunkOpen = false
     private var burstExplicitlyStarted = false
     private var chunkCorrupted = false
@@ -80,6 +96,7 @@ public final class WhoopSessionEngine {
         store: WhoopStore,
         transport: BLECommandTransport?,
         clockDriftThresholdSeconds: Int64 = 10,
+        clockHardBlockDriftSeconds: Int64 = 300,
         nowProvider: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
         onLog: @escaping (String) -> Void = { _ in },
         onBackfillComplete: @escaping () -> Void = {},
@@ -89,6 +106,7 @@ public final class WhoopSessionEngine {
         self.store = store
         self.transport = transport
         self.clockDriftThresholdSeconds = clockDriftThresholdSeconds
+        self.clockHardBlockDriftSeconds = max(clockDriftThresholdSeconds, clockHardBlockDriftSeconds)
         self.nowProvider = nowProvider
         self.tzOffsetProvider = tzOffsetProvider
         self.onLog = onLog
@@ -116,6 +134,7 @@ public final class WhoopSessionEngine {
         guard !handshakeStarted else { return }
         handshakeStarted = true
         clockCorrectionAttempted = false
+        awaitingSetClockResponse = false
         snapshot.clockValidated = false
         snapshot.isBackfilling = false
         chunkOpen = false
@@ -143,6 +162,7 @@ public final class WhoopSessionEngine {
         }
         handshakeStarted = false
         clockCorrectionAttempted = false
+        awaitingSetClockResponse = false
         snapshot.clockValidated = false
         snapshot.isBackfilling = false
         snapshot.heartRate = nil
@@ -163,8 +183,12 @@ public final class WhoopSessionEngine {
             return false
         }
         guard snapshot.clockValidated else {
-            onLog("Backfill deferred: waiting for validated GET_CLOCK (Issue #1 guard)")
-            transport?.send(.getClock, payload: [0x00], withResponse: true)
+            if awaitingSetClockResponse {
+                onLog("Backfill deferred: waiting for SET_CLOCK(10) response before GET_CLOCK(11)")
+            } else {
+                onLog("Backfill deferred: waiting for validated GET_CLOCK (Issue #1 guard)")
+                transport?.send(.getClock, payload: [0x00], withResponse: true)
+            }
             return false
         }
         guard !snapshot.isBackfilling else {
@@ -186,6 +210,7 @@ public final class WhoopSessionEngine {
     /// Requests `GET_CLOCK (cmd 11)` explicitly when bonded and RTC validation is still pending.
     public func requestClockValidation() {
         guard handshakeStarted, !snapshot.clockValidated else { return }
+        awaitingSetClockResponse = false
         transport?.send(.getClock, payload: [0x00], withResponse: true)
     }
 
@@ -389,12 +414,44 @@ public final class WhoopSessionEngine {
 
     // MARK: - Private Handlers
 
+    private static func commandPayloadHex(from rawFrame: [UInt8]) -> String {
+        guard rawFrame.count >= 11 else { return "" }
+        let length = Int(rawFrame[1]) | (Int(rawFrame[2]) << 8)
+        let payEnd = min(length, rawFrame.count - 4)
+        guard payEnd > 7 else { return "" }
+        return rawFrame[7..<payEnd].map { String(format: "%02x", $0) }.joined()
+    }
+
     private func handleCommandResponse(_ parsed: ParsedFrame, rawFrame: [UInt8]) {
+        var cmdNum: Int?
         if rawFrame.count > 6 {
-            let cmdNum = Int(rawFrame[6])
-            onCommandResponse?(cmdNum, rawFrame)
-            if cmdNum == 20 || cmdNum == 22 || cmdNum == 96 || cmdNum == 97 {
-                onLog("CMD_RESP(cmd=\(cmdNum), len=\(rawFrame.count))")
+            let num = Int(rawFrame[6])
+            cmdNum = num
+            onCommandResponse?(num, rawFrame)
+            switch num {
+            case 10:
+                let payloadHex = Self.commandPayloadHex(from: rawFrame)
+                onLog("CMD_RESP(cmd=10 SET_CLOCK, len=\(rawFrame.count), payload=\(payloadHex))")
+            case 11:
+                let payloadHex = Self.commandPayloadHex(from: rawFrame)
+                let clockStr = parsed.parsed["clock"]?.intValue.map(String.init) ?? "-"
+                onLog("CMD_RESP(cmd=11 GET_CLOCK, len=\(rawFrame.count), clock=\(clockStr), payload=\(payloadHex))")
+            case 35:
+                let payloadHex = Self.commandPayloadHex(from: rawFrame)
+                onLog("CMD_RESP(cmd=35 GET_HELLO_HARVARD, len=\(rawFrame.count), payload=\(payloadHex))")
+            case 20, 22, 96, 97:
+                onLog("CMD_RESP(cmd=\(num), len=\(rawFrame.count))")
+            default:
+                break
+            }
+        }
+
+        if cmdNum == Int(WhoopCommand.setClock.rawValue), awaitingSetClockResponse {
+            awaitingSetClockResponse = false
+            if let onSetClockAcknowledged {
+                onSetClockAcknowledged()
+            } else {
+                transport?.send(.getClock, payload: [0x00], withResponse: true)
             }
         }
 
@@ -417,25 +474,53 @@ public final class WhoopSessionEngine {
         }
     }
 
-    /// Issue #1 guard: validate strap RTC; if 0 (dormant) or drifted > threshold, SET_CLOCK + re-verify GET_CLOCK.
+    public static func isPlausibleClockEpoch(_ epoch: Int64) -> Bool {
+        epoch >= minValidClockEpoch && epoch <= maxValidClockEpoch
+    }
+
+    /// Issue #1 guard with separated soft/hard drift thresholds:
+    /// - Valid epoch (`2020–2100`) within soft threshold (`<= 10s`): validate immediately.
+    /// - First invalid/drifted reading: send 9-byte `SET_CLOCK (10)` and wait for `COMMAND_RESPONSE(cmd=10)`
+    ///   before re-reading `GET_CLOCK (11)` (never enqueue `GET_CLOCK` back-to-back with `SET_CLOCK`).
+    /// - Post-`SET_CLOCK` reading: hard-block backfill ONLY if epoch is outside `2020–2100` (e.g. 0/1970/1971)
+    ///   or drift exceeds `clockHardBlockDriftSeconds` (`300s`). Valid epochs with small residual drift
+    ///   (`<= 300s`) emit a diagnostic warning (`onClockResidualDrift`) and allow backfill to proceed.
     private func handleClockReading(_ deviceClock: Int64) {
         let wallNow = Int64(nowProvider().rounded())
         let drift = abs(wallNow - deviceClock)
+        let epochValid = Self.isPlausibleClockEpoch(deviceClock)
 
-        if deviceClock <= 0 || drift > clockDriftThresholdSeconds {
-            snapshot.clockValidated = false
+        if !epochValid || drift > clockDriftThresholdSeconds {
             if !clockCorrectionAttempted {
+                snapshot.clockValidated = false
                 clockCorrectionAttempted = true
-                onLog("RTC invalid/drifted (device=\(deviceClock), wall=\(wallNow), drift=\(drift)s) → sending SET_CLOCK(10) + GET_CLOCK(11)")
+                awaitingSetClockResponse = true
+                onLog("RTC invalid/drifted (device=\(deviceClock), wall=\(wallNow), drift=\(drift)s, validRange=\(epochValid)) → sending SET_CLOCK(10) and awaiting cmd=10 response")
                 let epoch = UInt32(max(0, wallNow))
                 transport?.send(.setClock, payload: WhoopCommand.setClockPayload(epochSec: epoch), withResponse: true)
-                transport?.send(.getClock, payload: [0x00], withResponse: true)
-            } else {
-                onLog("RTC still invalid after SET_CLOCK (device=\(deviceClock), drift=\(drift)s); backfill stays blocked")
+                onSetClockSent?()
+                return
             }
+
+            awaitingSetClockResponse = false
+            if !epochValid || drift > clockHardBlockDriftSeconds {
+                snapshot.clockValidated = false
+                onLog("RTC still invalid after SET_CLOCK (device=\(deviceClock), wall=\(wallNow), drift=\(drift)s, validRange=\(epochValid), hardBlock>\(clockHardBlockDriftSeconds)s); backfill stays blocked")
+                return
+            }
+
+            onLog("WARNING: RTC residual drift after SET_CLOCK (device=\(deviceClock), wall=\(wallNow), drift=\(drift)s <= \(clockHardBlockDriftSeconds)s) — proceeding with backfill")
+            onClockResidualDrift?(deviceClock, wallNow, drift)
+            let ref = ClockReference(deviceClock: deviceClock, wallClock: TimeInterval(wallNow))
+            snapshot.clockRef = ref
+            snapshot.clockValidated = true
+            lastClockSyncAt = TimeInterval(wallNow)
+            persistCursor(clockSyncAt: TimeInterval(wallNow))
+            onClockValidated?()
             return
         }
 
+        awaitingSetClockResponse = false
         let ref = ClockReference(deviceClock: deviceClock, wallClock: TimeInterval(wallNow))
         snapshot.clockRef = ref
         snapshot.clockValidated = true

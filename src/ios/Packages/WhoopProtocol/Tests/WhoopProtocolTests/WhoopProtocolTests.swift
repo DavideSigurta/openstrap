@@ -37,7 +37,8 @@ final class WhoopProtocolTests: XCTestCase {
     func testSetClockPayloadLittleEndian() {
         let epoch: UInt32 = 0x6939_A1B2
         let payload = WhoopCommand.setClockPayload(epochSec: epoch)
-        XCTAssertEqual(payload, [0xB2, 0xA1, 0x39, 0x69, 0x00, 0x00])
+        XCTAssertEqual(payload.count, 9)
+        XCTAssertEqual(payload, [0xB2, 0xA1, 0x39, 0x69, 0x39, 0x04, 0x00, 0x00, 0x00])
         let frame = WhoopCommand.setClock.frame(seq: 1, payload: payload)
         XCTAssertTrue(verifyFrame(frame).ok)
     }

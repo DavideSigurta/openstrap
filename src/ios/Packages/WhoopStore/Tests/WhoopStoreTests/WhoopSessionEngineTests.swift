@@ -136,11 +136,24 @@ final class WhoopSessionEngineTests: XCTestCase {
         // Backfill before clock validation must be deferred
         XCTAssertFalse(engine.requestBackfill())
 
-        // Dormant RTC (clock == 0) triggers SET_CLOCK + re-verify GET_CLOCK (both withResponse=true)
+        // Dormant RTC (clock == 0) triggers ONLY 9-byte SET_CLOCK and awaits cmd=10 response
         engine.handleControlFrame(getClockResponseFrame(epoch: 0))
         XCTAssertFalse(engine.snapshot.clockValidated)
-        XCTAssertEqual(transport.sent.map(\.command), [.getClock, .setClock, .getClock])
+        XCTAssertTrue(engine.isAwaitingSetClockResponse)
+        XCTAssertEqual(transport.sent.map(\.command), [.getClock, .setClock])
+        XCTAssertEqual(transport.sent[1].payload, WhoopCommand.setClockPayload(epochSec: UInt32(now)))
+        XCTAssertEqual(transport.sent[1].payload.count, 9)
         XCTAssertTrue(transport.sent.allSatisfy(\.withResponse))
+
+        // Deferring backfill while waiting for cmd=10 must NOT send a premature GET_CLOCK
+        XCTAssertFalse(engine.requestBackfill())
+        XCTAssertEqual(transport.sent.map(\.command), [.getClock, .setClock])
+
+        // Receiving COMMAND_RESPONSE(cmd=10, status=0x01) triggers GET_CLOCK(11) re-verification
+        let setClockAck = buildFrame(type: 36, seq: 2, cmd: 10, payload: [0x01])
+        engine.handleControlFrame(setClockAck)
+        XCTAssertFalse(engine.isAwaitingSetClockResponse)
+        XCTAssertEqual(transport.sent.map(\.command), [.getClock, .setClock, .getClock])
 
         // Re-verified GET_CLOCK within drift threshold unlocks backfill
         transport.sent.removeAll()
@@ -984,5 +997,149 @@ final class WhoopSessionEngineTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.lastTrim, 0)
         XCTAssertEqual(try store.pendingRawBatchCount(), 0)
         XCTAssertTrue(transport.sent.isEmpty)
+    }
+
+    func testSetClockDeferredCoordinatorHookAndFallbackRequestClockValidation() throws {
+        let store = try WhoopStore(inMemory: true)
+        let transport = MockBLETransport()
+        let now: TimeInterval = 1_765_400_000
+        let engine = WhoopSessionEngine(
+            deviceId: "DEMO-STRAP-01",
+            store: store,
+            transport: transport,
+            nowProvider: { now }
+        )
+
+        var setClockSentCount = 0
+        var setClockAckCount = 0
+        engine.onSetClockSent = { setClockSentCount += 1 }
+        engine.onSetClockAcknowledged = { setClockAckCount += 1 }
+
+        engine.onBonded()
+        transport.sent.removeAll()
+
+        // 11s soft drift triggers SET_CLOCK(10) only (not GET_CLOCK)
+        engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now - 11)))
+        XCTAssertEqual(setClockSentCount, 1)
+        XCTAssertEqual(setClockAckCount, 0)
+        XCTAssertTrue(engine.isAwaitingSetClockResponse)
+        XCTAssertEqual(transport.sent.map(\.command), [.setClock])
+
+        // cmd=10 response notifies coordinator hook so coordinator can apply 250ms settle before GET_CLOCK(11)
+        engine.handleControlFrame(buildFrame(type: 36, seq: 3, cmd: 10, payload: [0x01]))
+        XCTAssertEqual(setClockAckCount, 1)
+        XCTAssertFalse(engine.isAwaitingSetClockResponse)
+        XCTAssertEqual(transport.sent.map(\.command), [.setClock])
+
+        // Coordinator requests GET_CLOCK(11) after settle delay -> drift now 0s -> validated
+        engine.requestClockValidation()
+        XCTAssertEqual(transport.sent.map(\.command), [.setClock, .getClock])
+        engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now)))
+        XCTAssertTrue(engine.snapshot.clockValidated)
+        XCTAssertTrue(engine.requestBackfill())
+    }
+
+    func testSeparatedSoftAndHardClockDriftThresholds() throws {
+        let now: TimeInterval = 1_765_400_000
+
+        // 1. Valid epoch with 15s residual drift after SET_CLOCK (<= 300s): logs warning & unlocks backfill
+        do {
+            let store = try WhoopStore(inMemory: true)
+            let transport = MockBLETransport()
+            var residualEvents: [(Int64, Int64, Int64)] = []
+            let engine = WhoopSessionEngine(
+                deviceId: "DEMO-STRAP-01",
+                store: store,
+                transport: transport,
+                nowProvider: { now }
+            )
+            engine.onClockResidualDrift = { dev, wall, drift in
+                residualEvents.append((dev, wall, drift))
+            }
+
+            engine.onBonded()
+            transport.sent.removeAll()
+
+            // First reading: 12s drift (> 10s soft threshold) -> sends SET_CLOCK(10)
+            engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now - 12)))
+            XCTAssertFalse(engine.snapshot.clockValidated)
+            XCTAssertEqual(transport.sent.map(\.command), [.setClock])
+
+            // cmd=10 ACK triggers GET_CLOCK(11)
+            engine.handleControlFrame(buildFrame(type: 36, seq: 4, cmd: 10, payload: [0x01]))
+            XCTAssertEqual(transport.sent.map(\.command), [.setClock, .getClock])
+
+            // Second reading still has 15s residual drift (valid epoch, <= 300s) -> warning + backfill unlocked
+            engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now - 15)))
+            XCTAssertTrue(engine.snapshot.clockValidated)
+            XCTAssertEqual(residualEvents.count, 1)
+            XCTAssertEqual(residualEvents.first?.2, 15)
+            XCTAssertTrue(engine.requestBackfill())
+        }
+
+        // 2. Hard block: valid epoch with drift > 300s after SET_CLOCK stays blocked
+        do {
+            let store = try WhoopStore(inMemory: true)
+            let transport = MockBLETransport()
+            let engine = WhoopSessionEngine(
+                deviceId: "DEMO-STRAP-01",
+                store: store,
+                transport: transport,
+                nowProvider: { now }
+            )
+            engine.onBonded()
+            transport.sent.removeAll()
+
+            engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now - 400)))
+            engine.handleControlFrame(buildFrame(type: 36, seq: 4, cmd: 10, payload: [0x01]))
+            engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now - 350)))
+            XCTAssertFalse(engine.snapshot.clockValidated)
+            XCTAssertFalse(engine.requestBackfill())
+        }
+
+        // 3. Hard block: corrupted/reset epoch outside 2020–2100 (e.g. 1971) after SET_CLOCK stays blocked
+        do {
+            let store = try WhoopStore(inMemory: true)
+            let transport = MockBLETransport()
+            let engine = WhoopSessionEngine(
+                deviceId: "DEMO-STRAP-01",
+                store: store,
+                transport: transport,
+                nowProvider: { now }
+            )
+            engine.onBonded()
+            transport.sent.removeAll()
+
+            engine.handleControlFrame(getClockResponseFrame(epoch: 31_536_000)) // 1971-01-01
+            engine.handleControlFrame(buildFrame(type: 36, seq: 4, cmd: 10, payload: [0x01]))
+            engine.handleControlFrame(getClockResponseFrame(epoch: 31_536_005)) // still 1971
+            XCTAssertFalse(engine.snapshot.clockValidated)
+            XCTAssertFalse(engine.requestBackfill())
+        }
+    }
+
+    func testCommandResponseObservabilityLogsCmd10Cmd11AndCmd35() throws {
+        let store = try WhoopStore(inMemory: true)
+        let transport = MockBLETransport()
+        let now: TimeInterval = 1_765_400_000
+        var logs: [String] = []
+        var callbacks: [Int] = []
+        let engine = WhoopSessionEngine(
+            deviceId: "DEMO-STRAP-01",
+            store: store,
+            transport: transport,
+            nowProvider: { now },
+            onLog: { logs.append($0) }
+        )
+        engine.onCommandResponse = { cmd, _ in callbacks.append(cmd) }
+
+        engine.handleControlFrame(buildFrame(type: 36, seq: 1, cmd: 35, payload: [0x01, 0xAB]))
+        engine.handleControlFrame(buildFrame(type: 36, seq: 2, cmd: 10, payload: [0x01]))
+        engine.handleControlFrame(getClockResponseFrame(epoch: UInt32(now)))
+
+        XCTAssertEqual(callbacks, [35, 10, 11])
+        XCTAssertTrue(logs.contains(where: { $0.contains("CMD_RESP(cmd=35 GET_HELLO_HARVARD") && $0.contains("payload=01ab") }))
+        XCTAssertTrue(logs.contains(where: { $0.contains("CMD_RESP(cmd=10 SET_CLOCK") && $0.contains("payload=01") }))
+        XCTAssertTrue(logs.contains(where: { $0.contains("CMD_RESP(cmd=11 GET_CLOCK") && $0.contains("clock=\(Int64(now))") && $0.contains("payload=") }))
     }
 }

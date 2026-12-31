@@ -6,19 +6,23 @@ import WhoopStore
 /// Ring 1 — Polso ↔ SQLite iPhone coordinator.
 ///
 /// Owns:
-/// - Strict FIFO `GattCommandQueue` (`.withResponse` ONLY, `4.5s` safety timeout, zero `.withoutResponse` bypass)
+/// - Strict FIFO `GattCommandQueue` (`.withResponse` ONLY, `4.5s` default safety timeout, `10.0s` for `getHelloHarvard`, zero `.withoutResponse` bypass)
 /// - Conservative 2-threshold backfill watchdog (`7.0s` startup pre-first-signal, `13.5s` inter-chunk, `1.0s` polling)
-/// - `onCommandResponse` (`cmd 20`, `22`, `96`, `97`) observation recorded on `FlightRecorder`
+/// - `onCommandResponse` (`cmd 10`, `11`, `20`, `22`, `35`, `96`, `97`) observation recorded on `FlightRecorder`
+/// - `SET_CLOCK (10)` ack settle (`250ms`) + fallback timer (`2.0s`) before re-reading `GET_CLOCK (11)`
 /// - Max-1 automatic `cmd 20` recovery per sync cycle (plus explicit manual `forceAbortFirst` recovery)
 /// - Multi-window `cmd 22` catch-up loop governed by `BackfillWindowLoopPolicy`
 /// - Throttled `catchUpProgressLabel` updates (`>= 1.0s`, revealed after `>= 3.5s`, always cleared on exit)
 @MainActor
 final class StrapLinkCoordinator {
     static let gattSafetyTimeoutSec: TimeInterval = 4.5
+    static let helloHandshakeSafetyTimeoutSec: TimeInterval = 10.0
     static let backfillInitialTimeoutSec: TimeInterval = 7.0
     static let backfillInterChunkTimeoutSec: TimeInterval = 13.5
     static let backfillWatchdogPollNs: UInt64 = 1_000_000_000
     static let clockValidationRetryTimeoutNs: UInt64 = 4_000_000_000
+    static let setClockSettleNs: UInt64 = 250_000_000
+    static let setClockAckFallbackNs: UInt64 = 2_000_000_000
     static let appOpenBackfillThrottleSec: TimeInterval = 120
     static let manualAbortSettleNs: UInt64 = 250_000_000
     static let autoRecoverySettleNs: UInt64 = 300_000_000
@@ -53,6 +57,7 @@ final class StrapLinkCoordinator {
 
     private var clockValidationWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var clockValidationTimeoutTask: Task<Void, Never>?
+    private var setClockReReadTask: Task<Void, Never>?
 
     // MARK: - Catch-Up Label State
     private var catchUpStartedAt: Date?
@@ -90,11 +95,12 @@ final class StrapLinkCoordinator {
             onSafetyTimeout: { [weak self] item in
                 guard let self else { return }
                 let pending = self.gattQueue.pendingCount
-                self.onLog("WARNING: GATT write safety timeout (\(Self.gattSafetyTimeoutSec)s) on \(item.label) (pending=\(pending)) — advancing FIFO")
+                let effectiveTimeout = item.timeoutSec ?? Self.gattSafetyTimeoutSec
+                self.onLog("WARNING: GATT write safety timeout (\(effectiveTimeout)s) on \(item.label) (pending=\(pending)) — advancing FIFO")
                 self.recordFlightEvent(
                     level: .warn,
                     event: "gatt_write_safety_timeout",
-                    detail: "label=\(item.label), pending=\(pending)"
+                    detail: "label=\(item.label), timeout_s=\(effectiveTimeout), pending=\(pending)"
                 )
                 // GattCommandQueue advances immediately after onSafetyTimeout returns.
                 Task { @MainActor [weak self] in
@@ -106,17 +112,22 @@ final class StrapLinkCoordinator {
 
     // MARK: - Strict FIFO GATT Command Queue
 
-    /// Enqueues a WHOOP command frame through the strict FIFO `.withResponse` queue.
-    func enqueueCommand(_ command: WhoopCommand, payload: [UInt8]) {
+    /// Enqueues a WHOOP command frame through the strict FIFO `.withResponse` queue using a monotonic `seq`.
+    func enqueueCommand(
+        _ command: WhoopCommand,
+        payload: [UInt8],
+        label: String? = nil,
+        timeoutSec: TimeInterval? = nil
+    ) {
         seq = seq &+ 1
         let data = Data(command.frame(seq: seq, payload: payload))
-        gattQueue.enqueue(data, label: "cmd(\(command.rawValue))")
+        gattQueue.enqueue(data, label: label ?? "cmd(\(command.rawValue))", timeoutSec: timeoutSec)
         notifyQueueDepth()
     }
 
-    /// Enqueues an explicit pre-built frame (e.g. `getHelloHarvard` during initial bonding).
-    func enqueueRawFrame(_ data: Data, label: String) {
-        gattQueue.enqueue(data, label: label)
+    /// Enqueues an explicit pre-built frame through the strict FIFO queue.
+    func enqueueRawFrame(_ data: Data, label: String, timeoutSec: TimeInterval? = nil) {
+        gattQueue.enqueue(data, label: label, timeoutSec: timeoutSec)
         notifyQueueDepth()
     }
 
@@ -128,6 +139,8 @@ final class StrapLinkCoordinator {
 
     /// Clears all pending GATT writes and safety timers (on disconnect / state reset).
     func resetGattQueue() {
+        setClockReReadTask?.cancel()
+        setClockReReadTask = nil
         gattQueue.reset()
         notifyQueueDepth()
     }
@@ -138,14 +151,101 @@ final class StrapLinkCoordinator {
 
     // MARK: - Session Engine Event Hooks
 
-    /// Records `COMMAND_RESPONSE` frames for historical/sync control commands (`20`, `22`, `96`, `97`)
-    /// on `FlightRecorder` without falsely treating command ACKs as historical data activity.
+    private static func commandPayloadHex(from rawFrame: [UInt8]) -> String {
+        guard rawFrame.count >= 11 else { return "" }
+        let length = Int(rawFrame[1]) | (Int(rawFrame[2]) << 8)
+        let payEnd = min(length, rawFrame.count - 4)
+        guard payEnd > 7 else { return "" }
+        return rawFrame[7..<payEnd].map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Records `COMMAND_RESPONSE` frames for RTC/handshake/historical control commands
+    /// (`10`, `11`, `20`, `22`, `35`, `96`, `97`) on `FlightRecorder` without falsely treating
+    /// command ACKs as historical data activity.
     func handleCommandResponse(cmdNum: Int, rawFrame: [UInt8]) {
-        guard cmdNum == 20 || cmdNum == 22 || cmdNum == 96 || cmdNum == 97 else { return }
+        switch cmdNum {
+        case 10, 35:
+            let payloadHex = Self.commandPayloadHex(from: rawFrame)
+            recordFlightEvent(
+                level: .info,
+                event: "ble_cmd_response",
+                detail: "cmd=\(cmdNum), len=\(rawFrame.count), payload=\(payloadHex)"
+            )
+        case 11:
+            let payloadHex = Self.commandPayloadHex(from: rawFrame)
+            let decodedClock = parseFrame(rawFrame).parsed["clock"]?.intValue
+            let clockStr = decodedClock.map(String.init) ?? "-"
+            recordFlightEvent(
+                level: .info,
+                event: "ble_cmd_response",
+                detail: "cmd=11, len=\(rawFrame.count), clock=\(clockStr), payload=\(payloadHex)"
+            )
+        case 20, 22, 96, 97:
+            recordFlightEvent(
+                level: .info,
+                event: "ble_cmd_response",
+                detail: "cmd=\(cmdNum), len=\(rawFrame.count)"
+            )
+        default:
+            return
+        }
+    }
+
+    /// Starts a fallback timer after `SET_CLOCK (10)` is sent: if `COMMAND_RESPONSE(cmd=10)` is lost,
+    /// triggers `GET_CLOCK (11)` after `setClockAckFallbackNs` (`2.0s`) so clock validation can complete.
+    func handleSetClockSent(
+        engine: WhoopSessionEngine,
+        isConnected: @escaping () -> Bool,
+        isBonded: @escaping () -> Bool
+    ) {
+        setClockReReadTask?.cancel()
+        setClockReReadTask = Task { @MainActor [weak self, weak engine] in
+            do {
+                try await Task.sleep(nanoseconds: Self.setClockAckFallbackNs)
+            } catch {
+                return
+            }
+            guard let self, let engine, !Task.isCancelled else { return }
+            self.setClockReReadTask = nil
+            guard isConnected(), isBonded(), !engine.snapshot.clockValidated, engine.isAwaitingSetClockResponse else {
+                return
+            }
+            self.onLog("WARNING: SET_CLOCK(10) response not received within 2.0s — falling back to GET_CLOCK(11)")
+            self.recordFlightEvent(
+                level: .warn,
+                event: "ble_set_clock_ack_timeout",
+                detail: "fallback=get_clock"
+            )
+            engine.requestClockValidation()
+        }
+    }
+
+    /// Schedules `GET_CLOCK (11)` after receiving `COMMAND_RESPONSE(cmd=10)` plus a brief `250ms` settle delay.
+    func handleSetClockAcknowledged(
+        engine: WhoopSessionEngine,
+        isConnected: @escaping () -> Bool,
+        isBonded: @escaping () -> Bool
+    ) {
+        setClockReReadTask?.cancel()
+        setClockReReadTask = Task { @MainActor [weak self, weak engine] in
+            do {
+                try await Task.sleep(nanoseconds: Self.setClockSettleNs)
+            } catch {
+                return
+            }
+            guard let self, let engine, !Task.isCancelled else { return }
+            self.setClockReReadTask = nil
+            guard isConnected(), isBonded(), !engine.snapshot.clockValidated else { return }
+            self.onLog("SET_CLOCK(10) settled (250ms) → requesting GET_CLOCK(11) verification")
+            engine.requestClockValidation()
+        }
+    }
+
+    func handleClockResidualDrift(deviceClock: Int64, wallClock: Int64, driftSeconds: Int64) {
         recordFlightEvent(
-            level: .info,
-            event: "ble_cmd_response",
-            detail: "cmd=\(cmdNum), len=\(rawFrame.count)"
+            level: .warn,
+            event: "ble_clock_residual_drift",
+            detail: "device=\(deviceClock), wall=\(wallClock), drift_s=\(driftSeconds)"
         )
     }
 
@@ -166,6 +266,8 @@ final class StrapLinkCoordinator {
     }
 
     func finishPendingClockValidationWait() {
+        setClockReReadTask?.cancel()
+        setClockReReadTask = nil
         clockValidationTimeoutTask?.cancel()
         clockValidationTimeoutTask = nil
         guard !clockValidationWaiters.isEmpty else { return }
@@ -499,8 +601,12 @@ final class StrapLinkCoordinator {
     ) async -> Bool {
         guard isConnected(), isBonded() else { return false }
         if engine.snapshot.clockValidated { return true }
-        onLog("\(context): clock non validato → retry GET_CLOCK(11)...")
-        engine.requestClockValidation()
+        if engine.isAwaitingSetClockResponse {
+            onLog("\(context): SET_CLOCK(10) in corso → attendo conferma e rilettura GET_CLOCK(11)...")
+        } else {
+            onLog("\(context): clock non validato → retry GET_CLOCK(11)...")
+            engine.requestClockValidation()
+        }
         await waitForClockValidation(engine: engine)
         onSnapshotChanged(engine.snapshot)
         guard isConnected(), isBonded(), engine.snapshot.clockValidated else {

@@ -8,10 +8,12 @@ public final class GattCommandQueue {
     public struct QueuedWrite: Sendable {
         public let data: Data
         public let label: String
+        public let timeoutSec: TimeInterval?
 
-        public init(data: Data, label: String) {
+        public init(data: Data, label: String, timeoutSec: TimeInterval? = nil) {
             self.data = data
             self.label = label
+            self.timeoutSec = timeoutSec
         }
     }
 
@@ -39,8 +41,8 @@ public final class GattCommandQueue {
         self.onSafetyTimeout = onSafetyTimeout
     }
 
-    public func enqueue(_ data: Data, label: String) {
-        let item = QueuedWrite(data: data, label: label)
+    public func enqueue(_ data: Data, label: String, timeoutSec: TimeInterval? = nil) {
+        let item = QueuedWrite(data: data, label: label, timeoutSec: timeoutSec)
         if !hasWriteInFlight {
             hasWriteInFlight = true
             current = item
@@ -52,10 +54,10 @@ public final class GattCommandQueue {
     }
 
     /// Marks an external write (e.g. the first `getHelloHarvard` before `isBonded`) as in flight.
-    public func markExternalWriteInFlight(label: String) {
+    public func markExternalWriteInFlight(label: String, timeoutSec: TimeInterval? = nil) {
         cancelSafetyTimer()
         hasWriteInFlight = true
-        let item = QueuedWrite(data: Data(), label: label)
+        let item = QueuedWrite(data: Data(), label: label, timeoutSec: timeoutSec)
         current = item
         startSafetyTimer(for: item)
     }
@@ -83,7 +85,7 @@ public final class GattCommandQueue {
 
     private func startSafetyTimer(for item: QueuedWrite) {
         cancelSafetyTimer()
-        let timeout = max(0, safetyTimeoutSec)
+        let timeout = max(0, item.timeoutSec ?? safetyTimeoutSec)
         safetyTimerTask = Task { @MainActor [weak self] in
             let nanos = UInt64(timeout * 1_000_000_000)
             if nanos > 0 {

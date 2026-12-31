@@ -1789,6 +1789,35 @@ final class WhoopStoreTests: XCTestCase {
         XCTAssertEqual(queue.totalQueueDepth, 0)
     }
 
+    @MainActor
+    func testGattCommandQueuePerWriteExtendedTimeoutHonorsHelloHandshakeOverride() async {
+        var dispatched: [String] = []
+        var timedOut: [(String, TimeInterval?)] = []
+        let queue = GattCommandQueue(
+            safetyTimeoutSec: 0.04,
+            onDispatch: { dispatched.append($0.label) },
+            onSafetyTimeout: { timedOut.append(($0.label, $0.timeoutSec)) }
+        )
+
+        // Extended per-write timeout (0.25s) must NOT fire at the default 0.04s threshold
+        queue.enqueue(Data([0x23]), label: "getHelloHarvard", timeoutSec: 0.25)
+        XCTAssertEqual(dispatched, ["getHelloHarvard"])
+
+        try? await Task.sleep(nanoseconds: 100_000_000) // 0.10s > 0.04s default, < 0.25s override
+        XCTAssertTrue(timedOut.isEmpty, "Extended per-write timeout must not expire at default 0.04s")
+        XCTAssertTrue(queue.hasWriteInFlight)
+
+        // Normal completion releases slot cleanly; next write uses default 0.04s timeout
+        queue.handleWriteCompleted()
+        XCTAssertFalse(queue.hasWriteInFlight)
+
+        queue.enqueue(Data([0x0B]), label: "cmd(11)")
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(timedOut.count, 1)
+        XCTAssertEqual(timedOut.first?.0, "cmd(11)")
+        XCTAssertNil(timedOut.first?.1)
+    }
+
     func testOutboxOwnershipCoordinatorSerializesConcurrentOwnersAndFastGateRespectsForegroundVsBackground() async {
         let tracker = PipelineTestTracker()
         let coordinator = OutboxOwnershipCoordinator()

@@ -115,7 +115,7 @@ To prevent accidental device bricking, firmware modification, or data loss, `Com
 | :---: | :--- | :--- |
 | `3` | `TOGGLE_REALTIME_HR` | Enable/disable live HR + RR notifications |
 | `7` | `REPORT_VERSION_INFO` | Read strap firmware versions |
-| `10` | `SET_CLOCK` | Set strap RTC (`uint32 LE` epoch + 2 zero bytes) |
+| `10` | `SET_CLOCK` | Set strap RTC (9-byte `<IIB`: `uint32 LE` epoch + `0x00000439` LE + `0x00`) |
 | `11` | `GET_CLOCK` | Read strap RTC for drift validation |
 | `14` | `TOGGLE_GENERIC_HR_PROFILE` | Toggle standard BLE Heart Rate Service (`0x180D`) broadcast |
 | `20` | `ABORT_HISTORICAL_TRANSMITS` | Read-safe abort of an active historical stream (no trim mutation) |
@@ -153,7 +153,7 @@ Ring 1 owns the CoreBluetooth link (`WhoopBLEManager`) and deterministic protoco
 
 - **Strict FIFO `.withResponse` GATT Queue (`GattCommandQueue`):** Every command written to `cmdWriteChar` (`61080002`) is serialized through a strict single-write-in-flight FIFO queue using `.withResponse` exclusively (zero `.withoutResponse` bypasses). A `4.5s` per-write safety timeout guarantees that a lost CoreBluetooth `didWriteValueFor` callback advances the FIFO and logs a warning rather than deadlocking the BLE session.
 - **Single-Shot Post-Bond Handshake:** On bonding, `WhoopSessionEngine.onBonded()` executes once per connection: `exitHighFreqSync (97)`, disable `R10/R11` raw debug flood (`63`), read firmware (`7`), read battery (`26`), read clock (`11`), and enable live HR (`3`).
-- **RTC Clock Validation Guard:** Before any historical backfill is permitted, `GET_CLOCK (11)` is checked against wall-clock time (`clockDriftThresholdSeconds = 10s`). If the strap RTC is `0` (dormant) or drifted beyond `10s`, the engine sends `SET_CLOCK (10)` followed by a re-verification `GET_CLOCK (11)`. Backfill remains blocked until the clock is verified.
+- **RTC Clock Validation Guard:** Before any historical backfill is permitted, `GET_CLOCK (11)` is checked against wall-clock time (`clockDriftThresholdSeconds = 10s`). If the strap RTC is outside the valid epoch range (`2020–2100`) or drifted beyond `10s`, the engine sends the 9-byte `SET_CLOCK (10)` payload, waits for `COMMAND_RESPONSE(cmd=10)` (with a `250ms` settle delay and a `2.0s` timeout fallback), and then re-reads `GET_CLOCK (11)`. Backfill stays hard-blocked only for corrupted/reset epochs outside `2020–2100` or residual drift `> 300s`; small residual drifts (`<= 300s`) on a valid epoch log a `ble_clock_residual_drift` warning and allow backfill to proceed.
 - **Strict Burst Integrity & Atomic Safe-Trim ACK:**
   1. During an open burst (`HISTORY_START` -> `HISTORICAL_DATA` frames -> `HISTORY_END`), any CRC failure on the data channel sets `chunkCorrupted = true`, poisoning the burst so ACK is withheld.
   2. When `HISTORY_END` arrives on an intact burst, `WhoopStore.enqueueRawBatchAndSaveCursor` persists both the `raw_outbox` row and the updated `backfill_cursors` watermark in **one atomic SQLite transaction**.

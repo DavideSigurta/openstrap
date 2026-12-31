@@ -454,6 +454,57 @@ final class WhoopBLEManager: NSObject, ObservableObject, BLECommandTransport {
                     }
                 }
             }
+            eng.onSetClockSent = { [weak self, weak eng] in
+                guard let eng else { return }
+                let handle = { @MainActor in
+                    guard let self else { return }
+                    self.strapCoordinator.handleSetClockSent(
+                        engine: eng,
+                        isConnected: { [weak self] in self?.isConnected ?? false },
+                        isBonded: { [weak self] in self?.isBonded ?? false }
+                    )
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { handle() }
+                } else {
+                    Task { @MainActor in handle() }
+                }
+            }
+            eng.onSetClockAcknowledged = { [weak self, weak eng] in
+                guard let eng else { return }
+                let handle = { @MainActor in
+                    guard let self else { return }
+                    self.strapCoordinator.handleSetClockAcknowledged(
+                        engine: eng,
+                        isConnected: { [weak self] in self?.isConnected ?? false },
+                        isBonded: { [weak self] in self?.isBonded ?? false }
+                    )
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { handle() }
+                } else {
+                    Task { @MainActor in handle() }
+                }
+            }
+            eng.onClockResidualDrift = { [weak self] deviceClock, wallClock, driftSeconds in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.strapCoordinator.handleClockResidualDrift(
+                            deviceClock: deviceClock,
+                            wallClock: wallClock,
+                            driftSeconds: driftSeconds
+                        )
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.strapCoordinator.handleClockResidualDrift(
+                            deviceClock: deviceClock,
+                            wallClock: wallClock,
+                            driftSeconds: driftSeconds
+                        )
+                    }
+                }
+            }
             eng.attachTransport(self)
             self.engine = eng
             self.snapshot = eng.snapshot
@@ -2244,10 +2295,14 @@ extension WhoopBLEManager: CBPeripheralDelegate {
         } else {
             appendLog("CCCD pronte (3/3) → invio getHelloHarvard")
         }
-        // Enqueue through the strict FIFO GattCommandQueue (.withResponse, 4.5s safety timeout)
-        // ONLY AFTER CCCD notifications are active.
-        let helloFrame = WhoopCommand.getHelloHarvard.frame(seq: 1, payload: [0x00])
-        strapCoordinator.enqueueRawFrame(Data(helloFrame), label: "getHelloHarvard")
+        // Enqueue through the strict FIFO GattCommandQueue (.withResponse, 10.0s extended safety timeout
+        // for iOS SMP/encryption pairing, monotonic non-colliding seq) ONLY AFTER CCCD notifications are active.
+        strapCoordinator.enqueueCommand(
+            .getHelloHarvard,
+            payload: [0x00],
+            label: "getHelloHarvard",
+            timeoutSec: StrapLinkCoordinator.helloHandshakeSafetyTimeoutSec
+        )
         connectionStateText = "Pairing / Handshake..."
         updateStrapRingConnectedState()
     }
